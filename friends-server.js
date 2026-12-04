@@ -1,5 +1,5 @@
 'use strict';
-// Friends server for RichLauncher: online status, mod sync metadata, chat + TikTok-style streaks + TCP world relay.
+// Friends server for RichLauncher: online status, mod sync metadata, WebRTC calls & TCP world relay.
 const http = require('node:http');
 const net = require('node:net');
 const crypto = require('node:crypto');
@@ -11,73 +11,17 @@ const ONLINE_TTL_MS = 60_000;
 const JOIN_TIMEOUT_MS = 10_000;
 const NAME_PATTERN = /^[A-Za-z0-9_]{3,16}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$/;
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** lower-case name -> { name, address, versionId, mods, seen } */
 const players = new Map();
 /** lower-case name -> { socket, version } */
 const hosts = new Map();
-const callSignals = new Map();
 /** id -> { guest, rest, timer } */
 const pending = new Map();
-/** pairKey ("alice|bob") -> { messages: [], streak: { count, lastDayByUser: {}, updatedAt } } */
-const chats = new Map();
+/** targetLower -> Array<{ from, to, type, data, ts }> */
+const callSignals = new Map();
 
 const keyOk = (value) => !KEY || value === KEY;
-
-function pairKey(a, b) {
-  return [String(a).toLowerCase(), String(b).toLowerCase()].sort().join('|');
-}
-
-function dayStamp(ts = Date.now()) {
-  return Math.floor(ts / DAY_MS);
-}
-
-function getOrCreateChat(a, b) {
-  const key = pairKey(a, b);
-  let chat = chats.get(key);
-  if (!chat) {
-    chat = {
-      messages: [],
-      streak: { count: 0, lastDayByUser: {}, updatedAt: 0 },
-    };
-    chats.set(key, chat);
-  }
-  // Expire streak if > 48 hours passed since last mutual activity
-  if (chat.streak.count > 0 && Date.now() - chat.streak.updatedAt > 2 * DAY_MS) {
-    chat.streak.count = 0;
-  }
-  return chat;
-}
-
-function recordStreakActivity(chat, senderLower) {
-  const today = dayStamp();
-  const prevDay = chat.streak.lastDayByUser[senderLower] ?? -999;
-  chat.streak.lastDayByUser[senderLower] = today;
-
-  const users = Object.keys(chat.streak.lastDayByUser);
-  if (users.length >= 2) {
-    const days = users.map((u) => chat.streak.lastDayByUser[u]);
-    const bothActiveToday = days.every((d) => d === today);
-    const lastIncrementDay = chat.streak.updatedAt ? dayStamp(chat.streak.updatedAt) : -999;
-    if (bothActiveToday && lastIncrementDay < today) {
-      chat.streak.count = (lastIncrementDay === today - 1 || chat.streak.count === 0) ? chat.streak.count + 1 : 1;
-      chat.streak.updatedAt = Date.now();
-    } else if (prevDay < today && chat.streak.count === 0) {
-      chat.streak.updatedAt = Date.now();
-    }
-  }
-}
-
-function formatStreak(chat) {
-  const count = chat?.streak?.count || 0;
-  if (!count) return { count: 0, warning: false };
-  const remainingMs = 2 * DAY_MS - (Date.now() - chat.streak.updatedAt);
-  return {
-    count,
-    warning: remainingMs > 0 && remainingMs < 6 * 60 * 60 * 1000,
-  };
-}
 
 function readBody(request) {
   return new Promise((resolve) => {
@@ -85,7 +29,7 @@ function readBody(request) {
     const chunks = [];
     request.on('data', (chunk) => {
       size += chunk.length;
-      if (size > 3_145_728) {
+      if (size > 65_536) {
         request.destroy();
       } else {
         chunks.push(chunk);
@@ -146,17 +90,12 @@ const httpServer = http.createServer(async (request, response) => {
   }
 
   if (url.pathname === '/v1/status') {
-    const me = String(url.searchParams.get('me') || '');
     const names = (url.searchParams.get('names') || '').split(',').filter((name) => NAME_PATTERN.test(name)).slice(0, 100);
     const result = {};
     for (const name of names) {
       const lower = name.toLowerCase();
       const entry = players.get(lower);
       const host = hosts.get(lower);
-      const chat = NAME_PATTERN.test(me) ? chats.get(pairKey(me, name)) : null;
-      const unread = chat && NAME_PATTERN.test(me)
-        ? chat.messages.filter((m) => m.to.toLowerCase() === me.toLowerCase() && !m.read).length
-        : 0;
       result[name] = {
         online: isOnline(lower),
         address: entry?.address ?? null,
@@ -164,60 +103,9 @@ const httpServer = http.createServer(async (request, response) => {
         mods: entry?.mods ?? [],
         hosting: Boolean(host),
         worldVersion: host?.version ?? null,
-        streak: formatStreak(chat),
-        unread,
       };
     }
     return send(response, 200, { players: result });
-  }
-
-  if (url.pathname === '/v1/chat/history' && request.method === 'GET') {
-    const me = String(url.searchParams.get('me') || '');
-    const peer = String(url.searchParams.get('peer') || '');
-    if (!NAME_PATTERN.test(me) || !NAME_PATTERN.test(peer)) {
-      return send(response, 400, { error: 'bad name' });
-    }
-    const chat = getOrCreateChat(me, peer);
-    for (const m of chat.messages) {
-      if (m.to.toLowerCase() === me.toLowerCase()) m.read = true;
-    }
-    return send(response, 200, {
-      messages: chat.messages.slice(-100),
-      streak: formatStreak(chat),
-    });
-  }
-
-  if (url.pathname === '/v1/chat/send' && request.method === 'POST') {
-    const body = await readBody(request);
-    const from = String(body.from || '').trim();
-    const to = String(body.to || '').trim();
-    const kind = ['text', 'sticker', 'custom_sticker', 'gif', 'image'].includes(body.kind) ? body.kind : 'text';
-    const maxLen = (kind === 'image' || kind === 'custom_sticker') ? 1_500_000 : 1500;
-    const content = String(body.content || '').trim().slice(0, maxLen);
-    if (!NAME_PATTERN.test(from) || !NAME_PATTERN.test(to) || !content) {
-      return send(response, 400, { error: 'invalid message' });
-    }
-    if (kind === 'gif' && !/^https://[a-z0-9.-]+/i.test(content)) {
-      return send(response, 400, { error: 'invalid gif url' });
-    }
-    const chat = getOrCreateChat(from, to);
-    const msg = {
-      id: crypto.randomBytes(6).toString('hex'),
-      from,
-      to,
-      kind,
-      content,
-      ts: Date.now(),
-      read: false,
-    };
-    chat.messages.push(msg);
-    if (chat.messages.length > 200) chat.messages.shift();
-    recordStreakActivity(chat, from.toLowerCase());
-    return send(response, 200, {
-      ok: true,
-      message: msg,
-      streak: formatStreak(chat),
-    });
   }
 
   if (url.pathname === '/v1/call/signal' && request.method === 'POST') {
@@ -247,6 +135,7 @@ const httpServer = http.createServer(async (request, response) => {
     callSignals.delete(key);
     return send(response, 200, { signals });
   }
+
   return send(response, 404, { error: 'not found' });
 });
 
