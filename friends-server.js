@@ -229,12 +229,12 @@ function reply(socket, message) {
 
 function handleFirstLine(socket, message, rest) {
   if (!message || !keyOk(message.key)) {
-    reply(socket, { t: 'error', message: 'РќРµРІРµСЂРЅС‹Р№ РєР»СЋС‡ СЃРµСЂРІРµСЂР° РґСЂСѓР·РµР№.' });
+    reply(socket, { t: 'error', message: 'Неверный ключ сервера друзей.' });
     return socket.end();
   }
   if (message.t === 'host') {
     if (!NAME_PATTERN.test(String(message.name))) {
-      reply(socket, { t: 'error', message: 'РќРµРґРѕРїСѓСЃС‚РёРјС‹Р№ РЅРёРє.' });
+      reply(socket, { t: 'error', message: 'Недопустимый ник.' });
       return socket.end();
     }
     const lower = message.name.toLowerCase();
@@ -251,7 +251,7 @@ function handleFirstLine(socket, message, rest) {
   if (message.t === 'join') {
     const host = hosts.get(String(message.target).toLowerCase());
     if (!host) {
-      reply(socket, { t: 'error', message: 'Р”СЂСѓРі Р±РѕР»СЊС€Рµ РЅРµ СЂР°Р·РґР°С‘С‚ РјРёСЂ.' });
+      reply(socket, { t: 'error', message: 'Друг больше не раздаёт мир.' });
       return socket.end();
     }
     const id = crypto.randomBytes(8).toString('hex');
