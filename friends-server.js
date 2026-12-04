@@ -17,6 +17,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const players = new Map();
 /** lower-case name -> { socket, version } */
 const hosts = new Map();
+const callSignals = new Map();
 /** id -> { guest, rest, timer } */
 const pending = new Map();
 /** pairKey ("alice|bob") -> { messages: [], streak: { count, lastDayByUser: {}, updatedAt } } */
@@ -219,6 +220,33 @@ const httpServer = http.createServer(async (request, response) => {
     });
   }
 
+  if (url.pathname === '/v1/call/signal' && request.method === 'POST') {
+    const body = await readBody(request);
+    const from = String(body.from || '').trim();
+    const to = String(body.to || '').trim();
+    const type = String(body.type || '').trim();
+    if (!NAME_PATTERN.test(from) || !NAME_PATTERN.test(to) || !['offer', 'answer', 'ice', 'hangup', 'busy'].includes(type)) {
+      return send(response, 400, { error: 'invalid signal' });
+    }
+    const key = to.toLowerCase();
+    const queue = callSignals.get(key) || [];
+    queue.push({ from, to, type, data: body.data ?? null, ts: Date.now() });
+    if (queue.length > 50) queue.shift();
+    callSignals.set(key, queue);
+    return send(response, 200, { ok: true });
+  }
+
+  if (url.pathname === '/v1/call/poll' && request.method === 'GET') {
+    const me = String(url.searchParams.get('me') || '').trim();
+    if (!NAME_PATTERN.test(me)) {
+      return send(response, 400, { error: 'bad name' });
+    }
+    const key = me.toLowerCase();
+    const now = Date.now();
+    const signals = (callSignals.get(key) || []).filter((s) => now - s.ts < 30_000);
+    callSignals.delete(key);
+    return send(response, 200, { signals });
+  }
   return send(response, 404, { error: 'not found' });
 });
 
